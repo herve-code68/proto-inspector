@@ -28,9 +28,11 @@
       <button type="button" id="btn-stop" class="btn" disabled>Stop</button>
       <button type="button" id="btn-pause" class="btn" disabled>Pause</button>
       <button type="button" id="btn-clear" class="btn">Clear</button>
+      <button type="button" id="btn-test-length" class="btn">Run 76-byte test</button>
       <button type="button" id="btn-export" class="btn">Export JSON</button>
     </div>
     <div class="notice notice--error" id="error-banner" role="alert" hidden></div>
+    <div class="notice notice--warning" id="test-alert" role="status" aria-live="polite" hidden></div>
 
     <main class="layout">
       <aside class="connections" aria-label="WebSocket connections">
