@@ -1776,6 +1776,20 @@ function ensurePayload(frameId: string): Promise<FramePayloadResponse | null> {
 /* Static handlers                                                     */
 /* ------------------------------------------------------------------ */
 
+/**
+ * Runs an isolated synthetic-frame check. This deliberately does not inspect
+ * captured WebSocket traffic.
+ */
+function runSyntheticLengthTest(): void {
+  const syntheticFrame = new Uint8Array(76);
+  const notice = el<HTMLDivElement>("test-alert");
+  if (syntheticFrame.byteLength === 76) {
+    notice.textContent = "TEST ALERT: synthetic frame is exactly 76 bytes. Live WebSocket traffic was not inspected.";
+  } else {
+    notice.textContent = "Test failed: synthetic frame length was unexpected.";
+  }
+  notice.hidden = false;
+}
 function wireStaticHandlers(): void {
   el<HTMLButtonElement>("btn-start").addEventListener("click", () => {
     send({ type: "start-capture", mode: "cdp" });
@@ -1790,6 +1804,7 @@ function wireStaticHandlers(): void {
   el<HTMLButtonElement>("btn-clear").addEventListener("click", () => {
     send({ type: "clear-capture" });
   });
+  el<HTMLButtonElement>("btn-test-length").addEventListener("click", runSyntheticLengthTest);
   el<HTMLButtonElement>("btn-export").addEventListener("click", () => {
     void exportJson();
   });
