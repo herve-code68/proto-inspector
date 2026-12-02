@@ -1782,10 +1782,9 @@ function ensurePayload(frameId: string): Promise<FramePayloadResponse | null> {
  * This only updates the inspector UI; it does not send or modify traffic.
  */
 function notifyFrameLength(frame: FrameMetadata): void {
-  if (frame.size !== 76) return;
+  if (frame.size !== 76 || frame.direction !== "receive") return;
   const notice = el<HTMLDivElement>("frame-alert");
-  const direction = frame.direction === "receive" ? "incoming" : "outgoing";
-  notice.textContent = `⚠ 76-byte WebSocket frame received: ${direction} frame detected.`;
+  notice.textContent = "⚠ 76-byte incoming WebSocket frame detected.";
   notice.hidden = false;
 }
 function wireStaticHandlers(): void {
