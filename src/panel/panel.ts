@@ -54,7 +54,7 @@ import {
   type ExportFrame,
 } from "./format";
 
-const MAX_RENDERED_ROWS = 500;
+const MAX_RENDERED_ROWS = 5_000;
 const MAX_WAIT_MS = 10_000;
 
 const el = <T extends HTMLElement>(id: string): T => {
@@ -114,7 +114,7 @@ const state: PanelState = {
   selectedFrameId: null,
   payloads: new Map(),
   settings: {
-    retentionLimit: 500,
+    retentionLimit: 5_000,
     framePrefix: "auto",
     autoDecode: true,
     reusePickedSchema: true,
@@ -228,6 +228,11 @@ function handleWorkerMessage(message: WorkerResponse | WorkerEvent): void {
     case "frame-added": {
       state.frames.push(message.frame);
       state.payloads.set(message.payload.id, message.payload);
+      notifyFrameLength(message.frame);
+      // Decode each incoming frame as it arrives, not only after row selection.
+      // The payload is already available, so the result is cached before the
+      // live row is built.
+      resolvedDecode(message.frame);
       trimLocalFrames();
       if (passesFilters(message.frame)) appendRow(message.frame);
       updateMessageCount();
@@ -491,11 +496,9 @@ function passesFilters(frame: FrameMetadata): boolean {
   if (state.filters.connectionId && frame.connectionId !== state.filters.connectionId) return false;
   if (state.filters.direction && frame.direction !== state.filters.direction) return false;
   if (state.filters.status) {
-    // The stored decodeStatus is what the worker wrote when the frame arrived,
-    // which is always "not-attempted": decoding happens here, on demand. The
-    // badge shows the resolved status, so the filter must read the same value
-    // or a "decoded" filter could never match anything.
-    const status = resolvedDecode(frame)?.status ?? frame.decodeStatus;
+    // Never decode every frame just to filter a live stream. Use a cached
+    // result when available; otherwise use the capture-time status.
+    const status = state.outcomes.get(frame.id)?.outcome.status ?? frame.decodeStatus;
     if (status !== state.filters.status) return false;
   }
   const search = state.filters.search.trim().toLowerCase();
@@ -654,7 +657,9 @@ function buildRow(frame: FrameMetadata): HTMLTableRowElement {
   formatCell.className = "col-format";
   formatCell.textContent = frame.kind;
 
-  const resolved = resolvedDecode(frame);
+  // Incoming frames are decoded in handleWorkerMessage before this row is
+  // built. Rendering only reads the cached result, keeping the table cheap.
+  const resolved = state.outcomes.get(frame.id)?.outcome ?? null;
   const status = document.createElement("td");
   const badge = statusBadge(resolved?.status ?? frame.decodeStatus);
   const badgeEl = document.createElement("span");
@@ -716,14 +721,16 @@ function selectFrame(id: string): void {
     row.classList.toggle("is-selected", (row as HTMLTableRowElement).dataset.frameId === id);
   }
   const frame = state.frames.find((candidate) => candidate.id === id);
-  if (frame) state.selectedConnectionId = frame.connectionId;
+  if (frame) {
+    state.selectedConnectionId = frame.connectionId;
+    // Decode only this message. The payload normally arrived with frame-added;
+    // if not, the detail view will show its normal waiting state.
+    resolvedDecode(frame);
+  }
   send({ type: "request-frame", id });
+  refreshRow(id);
   renderDetail();
 }
-
-/* ------------------------------------------------------------------ */
-/* Detail                                                              */
-/* ------------------------------------------------------------------ */
 
 function selectedFrame(): FrameMetadata | null {
   if (!state.selectedFrameId) return null;
@@ -1022,9 +1029,18 @@ function renderDecodedTab(frame: FrameMetadata, bytes: Uint8Array | null, waitin
   if (frame.kind === "text") {
     renderTypeSource(null);
     const text = state.payloads.get(frame.id)?.text ?? null;
-    output.textContent = text === null
-      ? "This is a text frame."
-      : `This is a text frame; schema decoding does not apply.\n\n${text}`;
+    if (text === null) {
+      output.textContent = "This is a text frame.";
+      return;
+    }
+    // Deterministic local handling: format JSON text frames automatically.
+    // Non-JSON text is preserved exactly; no network or AI is involved.
+    try {
+      const parsed: unknown = JSON.parse(text);
+      output.textContent = `JSON text frame (parsed locally)\n\n${JSON.stringify(parsed, null, 2)}`;
+    } catch {
+      output.textContent = `Text frame (not JSON)\n\n${text}`;
+    }
     return;
   }
   if (bytes === null) {
@@ -1761,6 +1777,21 @@ function ensurePayload(frameId: string): Promise<FramePayloadResponse | null> {
 /* Static handlers                                                     */
 /* ------------------------------------------------------------------ */
 
+/**
+ * Show a passive notice for every captured WebSocket frame.
+ * This is general activity feedback: it does not inspect message contents,
+ * target a particular frame size, or send/modify any traffic.
+ */
+function showFrameNotice(message: string): void {
+  const notice = el<HTMLDivElement>("frame-alert");
+  notice.textContent = message;
+  notice.hidden = false;
+}
+
+function notifyFrameLength(frame: FrameMetadata): void {
+  const direction = frame.direction === "receive" ? "incoming" : "outgoing";
+  showFrameNotice(`WebSocket activity: ${direction} message captured — ${frame.size} bytes.`);
+}
 function wireStaticHandlers(): void {
   el<HTMLButtonElement>("btn-start").addEventListener("click", () => {
     send({ type: "start-capture", mode: "cdp" });
@@ -1777,6 +1808,9 @@ function wireStaticHandlers(): void {
   });
   el<HTMLButtonElement>("btn-export").addEventListener("click", () => {
     void exportJson();
+  });
+  el<HTMLButtonElement>("btn-test-notice").addEventListener("click", () => {
+    showFrameNotice("Test notice: the Proto Inspector notification area is working.");
   });
   for (const tab of document.querySelectorAll<HTMLButtonElement>(".view-tab")) {
     tab.addEventListener("click", () => showView((tab.dataset.view ?? "capture") as PanelView));

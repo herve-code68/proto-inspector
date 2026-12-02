@@ -29,8 +29,10 @@
       <button type="button" id="btn-pause" class="btn" disabled>Pause</button>
       <button type="button" id="btn-clear" class="btn">Clear</button>
       <button type="button" id="btn-export" class="btn">Export JSON</button>
+      <button type="button" id="btn-test-notice" class="btn">Test notice</button>
     </div>
     <div class="notice notice--error" id="error-banner" role="alert" hidden></div>
+    <div class="notice notice--warning" id="frame-alert" role="status" aria-live="polite" hidden></div>
 
     <main class="layout">
       <aside class="connections" aria-label="WebSocket connections">
@@ -165,8 +167,8 @@
                aria-labelledby="settings-tab-general">
         <label class="field field--narrow">
           <span class="field__label">Retention limit (messages)</span>
-          <input type="number" id="input-retention" min="100" max="50000" step="100" value="500" />
-          <span class="field__hint">Oldest messages are dropped first.</span>
+          <input type="number" id="input-retention" min="100" max="50000" step="100" value="5000" />
+          <span class="field__hint">Oldest messages are dropped first. The list displays up to 5,000 rows at a time.</span>
         </label>
         <label class="field field--wide">
           <span class="field__label">Frame prefix</span>
