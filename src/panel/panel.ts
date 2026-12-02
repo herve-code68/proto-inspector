@@ -1778,13 +1778,14 @@ function ensurePayload(frameId: string): Promise<FramePayloadResponse | null> {
 /* ------------------------------------------------------------------ */
 
 /**
- * Show a passive in-panel notice when a captured WebSocket frame is 76 bytes.
- * This only updates the inspector UI; it does not send or modify traffic.
+ * Show a passive notice for every captured WebSocket frame.
+ * This is general activity feedback: it does not inspect message contents,
+ * target a particular frame size, or send/modify any traffic.
  */
 function notifyFrameLength(frame: FrameMetadata): void {
-  if (frame.size !== 76 || frame.direction !== "receive") return;
   const notice = el<HTMLDivElement>("frame-alert");
-  notice.textContent = "⚠ 76-byte incoming WebSocket frame detected.";
+  const direction = frame.direction === "receive" ? "Incoming" : "Outgoing";
+  notice.textContent = `WebSocket activity: ${direction.toLowerCase()} message captured — ${frame.size} bytes.`;
   notice.hidden = false;
 }
 function wireStaticHandlers(): void {
