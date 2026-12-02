@@ -1782,11 +1782,15 @@ function ensurePayload(frameId: string): Promise<FramePayloadResponse | null> {
  * This is general activity feedback: it does not inspect message contents,
  * target a particular frame size, or send/modify any traffic.
  */
-function notifyFrameLength(frame: FrameMetadata): void {
+function showFrameNotice(message: string): void {
   const notice = el<HTMLDivElement>("frame-alert");
-  const direction = frame.direction === "receive" ? "Incoming" : "Outgoing";
-  notice.textContent = `WebSocket activity: ${direction.toLowerCase()} message captured — ${frame.size} bytes.`;
+  notice.textContent = message;
   notice.hidden = false;
+}
+
+function notifyFrameLength(frame: FrameMetadata): void {
+  const direction = frame.direction === "receive" ? "incoming" : "outgoing";
+  showFrameNotice(`WebSocket activity: ${direction} message captured — ${frame.size} bytes.`);
 }
 function wireStaticHandlers(): void {
   el<HTMLButtonElement>("btn-start").addEventListener("click", () => {
@@ -1804,6 +1808,9 @@ function wireStaticHandlers(): void {
   });
   el<HTMLButtonElement>("btn-export").addEventListener("click", () => {
     void exportJson();
+  });
+  el<HTMLButtonElement>("btn-test-notice").addEventListener("click", () => {
+    showFrameNotice("Test notice: the Proto Inspector notification area is working.");
   });
   for (const tab of document.querySelectorAll<HTMLButtonElement>(".view-tab")) {
     tab.addEventListener("click", () => showView((tab.dataset.view ?? "capture") as PanelView));
