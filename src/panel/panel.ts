@@ -228,6 +228,7 @@ function handleWorkerMessage(message: WorkerResponse | WorkerEvent): void {
     case "frame-added": {
       state.frames.push(message.frame);
       state.payloads.set(message.payload.id, message.payload);
+      notifyFrameLength(message.frame);
       // Decode each incoming frame as it arrives, not only after row selection.
       // The payload is already available, so the result is cached before the
       // live row is built.
@@ -1777,17 +1778,14 @@ function ensurePayload(frameId: string): Promise<FramePayloadResponse | null> {
 /* ------------------------------------------------------------------ */
 
 /**
- * Runs an isolated synthetic-frame check. This deliberately does not inspect
- * captured WebSocket traffic.
+ * Show a passive in-panel notice when a captured WebSocket frame is 76 bytes.
+ * This only updates the inspector UI; it does not send or modify traffic.
  */
-function runSyntheticLengthTest(): void {
-  const syntheticFrame = new Uint8Array(76);
-  const notice = el<HTMLDivElement>("test-alert");
-  if (syntheticFrame.byteLength === 76) {
-    notice.textContent = "TEST ALERT: synthetic frame is exactly 76 bytes. Live WebSocket traffic was not inspected.";
-  } else {
-    notice.textContent = "Test failed: synthetic frame length was unexpected.";
-  }
+function notifyFrameLength(frame: FrameMetadata): void {
+  if (frame.size !== 76) return;
+  const notice = el<HTMLDivElement>("frame-alert");
+  const direction = frame.direction === "receive" ? "incoming" : "outgoing";
+  notice.textContent = `⚠ 76-byte WebSocket frame received: ${direction} frame detected.`;
   notice.hidden = false;
 }
 function wireStaticHandlers(): void {
@@ -1804,7 +1802,6 @@ function wireStaticHandlers(): void {
   el<HTMLButtonElement>("btn-clear").addEventListener("click", () => {
     send({ type: "clear-capture" });
   });
-  el<HTMLButtonElement>("btn-test-length").addEventListener("click", runSyntheticLengthTest);
   el<HTMLButtonElement>("btn-export").addEventListener("click", () => {
     void exportJson();
   });
