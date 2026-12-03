@@ -57,6 +57,55 @@ import {
 const MAX_RENDERED_ROWS = 500;
 const MAX_WAIT_MS = 10_000;
 
+// A single alert per DevTools panel lifetime; checking the byte count is O(1).
+let warnedAbout76ByteFrame = false;
+let warningAudioContext: AudioContext | null = null;
+
+function prepareWarningAudio(): void {
+  if (!warningAudioContext && typeof window.AudioContext === "function") {
+    warningAudioContext = new window.AudioContext();
+  }
+  if (warningAudioContext?.state === "suspended") {
+    void warningAudioContext.resume().catch(() => undefined);
+  }
+}
+
+function warnFor76ByteFrame(frame: FrameMetadata): void {
+  if (warnedAbout76ByteFrame || frame.size !== 76) return;
+  warnedAbout76ByteFrame = true;
+
+  const notice = document.createElement("div");
+  notice.setAttribute("role", "alert");
+  notice.setAttribute("aria-live", "assertive");
+  notice.textContent = "⚠ Warning: a 76-byte WebSocket message was detected.";
+  notice.style.cssText = [
+    "position:fixed", "z-index:9999", "top:16px", "right:16px",
+    "max-width: min(420px, calc(100vw - 32px))", "padding:12px 16px",
+    "border:1px solid #d97706", "border-radius:10px",
+    "background:#451a03", "color:#fff7ed", "font:600 13px/1.4 system-ui,sans-serif",
+    "box-shadow:0 8px 28px rgba(0,0,0,.28)",
+  ].join(";");
+  document.body.append(notice);
+  window.setTimeout(() => notice.remove(), 4500);
+
+  // Short generated tone: no audio asset, network request, or payload processing.
+  prepareWarningAudio();
+  const context = warningAudioContext;
+  if (!context || context.state !== "running") return;
+  const oscillator = context.createOscillator();
+  const gain = context.createGain();
+  const now = context.currentTime;
+  oscillator.type = "sine";
+  oscillator.frequency.setValueAtTime(880, now);
+  gain.gain.setValueAtTime(0.0001, now);
+  gain.gain.exponentialRampToValueAtTime(0.18, now + 0.012);
+  gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.22);
+  oscillator.connect(gain);
+  gain.connect(context.destination);
+  oscillator.start(now);
+  oscillator.stop(now + 0.23);
+}
+
 const el = <T extends HTMLElement>(id: string): T => {
   const node = document.getElementById(id);
   if (!node) throw new Error(`Missing element #${id}`);
@@ -226,6 +275,7 @@ function handleWorkerMessage(message: WorkerResponse | WorkerEvent): void {
       return;
     }
     case "frame-added": {
+      warnFor76ByteFrame(message.frame);
       state.frames.push(message.frame);
       state.payloads.set(message.payload.id, message.payload);
       trimLocalFrames();
@@ -1763,6 +1813,8 @@ function ensurePayload(frameId: string): Promise<FramePayloadResponse | null> {
 
 function wireStaticHandlers(): void {
   el<HTMLButtonElement>("btn-start").addEventListener("click", () => {
+    // Unlock Web Audio from the user gesture so a later frame can beep.
+    prepareWarningAudio();
     send({ type: "start-capture", mode: "cdp" });
   });
   el<HTMLButtonElement>("btn-stop").addEventListener("click", () => {
