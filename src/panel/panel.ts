@@ -334,6 +334,8 @@ function applySnapshot(snapshot: SnapshotResponse): void {
   state.status = snapshot.status;
   state.connections = new Map(snapshot.connections.map((record) => [record.connection.id, record]));
   state.frames = [...snapshot.frames];
+  // The panel may connect after frames have already arrived; inspect the snapshot too.
+  for (const frame of snapshot.frames) warnFor76ByteFrame(frame);
   state.payloads.clear();
   state.chosenTypes.clear();
   state.forcedDecodes.clear();
