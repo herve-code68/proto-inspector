@@ -57,6 +57,68 @@ import {
 const MAX_RENDERED_ROWS = 500;
 const MAX_WAIT_MS = 10_000;
 
+// A single alert per DevTools panel lifetime; checking the byte count is O(1).
+let warnedAbout76ByteFrame = false;
+let warningAudioContext: AudioContext | null = null;
+
+function prepareWarningAudio(): void {
+  if (!warningAudioContext && typeof window.AudioContext === "function") {
+    warningAudioContext = new window.AudioContext();
+  }
+  if (warningAudioContext?.state === "suspended") {
+    void warningAudioContext.resume().catch(() => undefined);
+  }
+}
+
+function warnFor76ByteFrame(frame: FrameMetadata, payloadBase64?: string): void {
+  // Cross-check the metadata against the actual bytes delivered with live frames.
+  // This keeps the warning reliable even if a future metadata field is incorrect.
+  const padding = payloadBase64?.endsWith("==") ? 2 : payloadBase64?.endsWith("=") ? 1 : 0;
+  const payloadSize = payloadBase64 === undefined
+    ? undefined
+    : Math.floor((payloadBase64.length * 3) / 4) - padding;
+  const is76ByteFrame = frame.size === 76 || payloadSize === 76;
+  if (warnedAbout76ByteFrame || !is76ByteFrame) return;
+  warnedAbout76ByteFrame = true;
+  console.warn("[Proto Inspector] Detected a 76-byte WebSocket message.", {
+    metadataSize: frame.size,
+    payloadSize,
+    frameId: frame.id,
+    direction: frame.direction,
+  });
+
+  const notice = document.createElement("div");
+  notice.setAttribute("role", "alert");
+  notice.setAttribute("aria-live", "assertive");
+  notice.textContent = "⚠ Warning: a 76-byte WebSocket message was detected.";
+  notice.style.cssText = [
+    "position:fixed", "z-index:9999", "top:16px", "right:16px",
+    "max-width: min(420px, calc(100vw - 32px))", "padding:12px 16px",
+    "border:1px solid #d97706", "border-radius:10px",
+    "background:#451a03", "color:#fff7ed", "font:600 13px/1.4 system-ui,sans-serif",
+    "box-shadow:0 8px 28px rgba(0,0,0,.28)",
+  ].join(";");
+  document.body.append(notice);
+  window.setTimeout(() => notice.remove(), 4500);
+
+  // Short generated tone: no audio asset, network request, or payload processing.
+  prepareWarningAudio();
+  const context = warningAudioContext;
+  if (!context || context.state !== "running") return;
+  const oscillator = context.createOscillator();
+  const gain = context.createGain();
+  const now = context.currentTime;
+  oscillator.type = "sine";
+  oscillator.frequency.setValueAtTime(880, now);
+  gain.gain.setValueAtTime(0.0001, now);
+  gain.gain.exponentialRampToValueAtTime(0.18, now + 0.012);
+  gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.22);
+  oscillator.connect(gain);
+  gain.connect(context.destination);
+  oscillator.start(now);
+  oscillator.stop(now + 0.23);
+}
+
 const el = <T extends HTMLElement>(id: string): T => {
   const node = document.getElementById(id);
   if (!node) throw new Error(`Missing element #${id}`);
@@ -226,6 +288,7 @@ function handleWorkerMessage(message: WorkerResponse | WorkerEvent): void {
       return;
     }
     case "frame-added": {
+      warnFor76ByteFrame(message.frame, message.payload.base64);
       state.frames.push(message.frame);
       state.payloads.set(message.payload.id, message.payload);
       trimLocalFrames();
@@ -284,6 +347,8 @@ function applySnapshot(snapshot: SnapshotResponse): void {
   state.status = snapshot.status;
   state.connections = new Map(snapshot.connections.map((record) => [record.connection.id, record]));
   state.frames = [...snapshot.frames];
+  // The panel may connect after frames have already arrived; inspect the snapshot too.
+  for (const frame of snapshot.frames) warnFor76ByteFrame(frame);
   state.payloads.clear();
   state.chosenTypes.clear();
   state.forcedDecodes.clear();
@@ -1763,6 +1828,8 @@ function ensurePayload(frameId: string): Promise<FramePayloadResponse | null> {
 
 function wireStaticHandlers(): void {
   el<HTMLButtonElement>("btn-start").addEventListener("click", () => {
+    // Unlock Web Audio from the user gesture so a later frame can beep.
+    prepareWarningAudio();
     send({ type: "start-capture", mode: "cdp" });
   });
   el<HTMLButtonElement>("btn-stop").addEventListener("click", () => {
