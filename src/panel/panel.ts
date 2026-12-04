@@ -70,9 +70,22 @@ function prepareWarningAudio(): void {
   }
 }
 
-function warnFor76ByteFrame(frame: FrameMetadata): void {
-  if (warnedAbout76ByteFrame || frame.size !== 76) return;
+function warnFor76ByteFrame(frame: FrameMetadata, payloadBase64?: string): void {
+  // Cross-check the metadata against the actual bytes delivered with live frames.
+  // This keeps the warning reliable even if a future metadata field is incorrect.
+  const padding = payloadBase64?.endsWith("==") ? 2 : payloadBase64?.endsWith("=") ? 1 : 0;
+  const payloadSize = payloadBase64 === undefined
+    ? undefined
+    : Math.floor((payloadBase64.length * 3) / 4) - padding;
+  const is76ByteFrame = frame.size === 76 || payloadSize === 76;
+  if (warnedAbout76ByteFrame || !is76ByteFrame) return;
   warnedAbout76ByteFrame = true;
+  console.warn("[Proto Inspector] Detected a 76-byte WebSocket message.", {
+    metadataSize: frame.size,
+    payloadSize,
+    frameId: frame.id,
+    direction: frame.direction,
+  });
 
   const notice = document.createElement("div");
   notice.setAttribute("role", "alert");
@@ -275,7 +288,7 @@ function handleWorkerMessage(message: WorkerResponse | WorkerEvent): void {
       return;
     }
     case "frame-added": {
-      warnFor76ByteFrame(message.frame);
+      warnFor76ByteFrame(message.frame, message.payload.base64);
       state.frames.push(message.frame);
       state.payloads.set(message.payload.id, message.payload);
       trimLocalFrames();
