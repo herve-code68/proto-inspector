@@ -25,7 +25,8 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", ".
 const { version } = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"));
 const extensionDir = path.join(root, "dist", `proto-inspector-${version}`);
 const PORT = 8799;
-const PAGE_URL = `http://127.0.0.1:${PORT}/`;
+const SERVER_URL = `http://127.0.0.1:${PORT}/`;
+const PAGE_URL = SERVER_URL;
 
 function findChrome() {
   if (process.env.CHROME_PATH) return process.env.CHROME_PATH;
@@ -74,7 +75,7 @@ async function main() {
   await waitFor(
     async () => {
       try {
-        const response = await fetch(PAGE_URL);
+        const response = await fetch(SERVER_URL);
         return response.ok;
       } catch {
         return false;
@@ -87,7 +88,7 @@ async function main() {
   const profileDir = fs.mkdtempSync(path.join(os.tmpdir(), "proto-inspector-e2e-"));
   const browser = await puppeteer.launch({
     executablePath: findChrome(),
-    headless: "new",
+    headless: process.env.PROTO_INSPECTOR_HEADFUL === "1" ? false : "new",
     userDataDir: profileDir,
     args: [
       `--disable-extensions-except=${extensionDir}`,
@@ -168,15 +169,74 @@ async function main() {
       window.dispatchEvent(new CustomEvent("proto-inspector:tab-id", { detail: id }));
     }, tabId);
 
-    await panel.waitForSelector("#btn-start:not([disabled])", { timeout: 10_000 });
-    await panel.click("#btn-start");
-
     await waitFor(
       async () => (await panel.$eval("#status-dot", (el) => el.dataset.state)) === "capturing",
       15_000,
       "capture to start",
     );
-    console.log("  ok  capture started");
+    console.log("  ok  capture auto-started when the inspector opened");
+
+    await page.reload({ waitUntil: "load" });
+    await page.waitForFunction(() => window.__protoInspectorFastActionHook === true);
+    check(true, "page-side WebSocket hook is installed without a demo URL parameter");
+
+    await page.evaluate(() => {
+      document.querySelector("#aviator-fixture").hidden = false;
+    });
+    try {
+      await panel.waitForFunction(
+        () => document.querySelector("#interface-snapshot-text")?.textContent?.includes("Aviator simulator") === true,
+        { timeout: 10_000 },
+      );
+    } catch (error) {
+      console.error("  debug  inspected page:", await page.$eval("body", (el) => el.innerText.slice(0, 500)));
+      console.error("  debug  inspector page:", await panel.$eval("body", (el) => el.innerText.slice(0, 1200)));
+      throw error;
+    }
+    await page.evaluate(() => window.sendMarker59());
+    await panel.waitForFunction(
+      () => document.querySelector("#rule-proof-status")?.textContent?.includes("Cash Out clicked") === true,
+      { timeout: 10_000 },
+    );
+    const ruleObservation = await panel.$eval("#rule-observation", (el) => el.textContent ?? "");
+    check(/WebSocket message to page click dispatch: [0-9.]+ ms/.test(ruleObservation) && /Page-side handling: [0-9.]+ ms/.test(ruleObservation), "59-byte marker triggers the page-side Cash Out action and reports timing");
+    const proof = await panel.evaluate(() => ({
+      frame: document.querySelector("#rule-proof-frame")?.textContent ?? "",
+      page: document.querySelector("#rule-proof-page")?.textContent ?? "",
+      action: document.querySelector("#rule-proof-action")?.textContent ?? "",
+      result: document.querySelector("#rule-proof-result")?.textContent ?? "",
+    }));
+    check(/59 bytes/.test(proof.frame), "proof card records the received message size");
+    check(/Cash Out 164 RWF/.test(proof.page), "proof card records the page evidence it read");
+    check(/Cash Out 164 RWF/.test(proof.action) && /Clicked/.test(proof.result), "proof card records the clicked page control");
+    const cashoutClickCount = await page.evaluate(() => window.cashoutClickCount ?? 0);
+    check(cashoutClickCount === 1, "59-byte rule dispatches one page control click");
+    await panel.waitForFunction(
+      () => document.querySelector("#interface-snapshot-text")?.textContent?.includes("Cashed out 164 RWF") === true,
+      { timeout: 10_000 },
+    );
+    check(true, "Proto Inspector reads the page state after the click");
+    if (process.env.PROTO_INSPECTOR_PROOF_SCREENSHOT) {
+      const screenshotPath = process.env.PROTO_INSPECTOR_PROOF_SCREENSHOT;
+      fs.mkdirSync(path.dirname(screenshotPath), { recursive: true });
+      await panel.screenshot({ path: screenshotPath });
+    }
+    if (process.env.PROTO_INSPECTOR_RULE_ONLY === "1") {
+      if (failures.length > 0) throw new Error(failures.join("\n"));
+      console.log("\n59-byte rule end-to-end check passed.");
+      return;
+    }
+
+    await panel.waitForFunction(
+      () => document.querySelector("#live-page-frame")?.src.startsWith("data:image/jpeg;base64,") === true,
+      { timeout: 15_000 },
+    );
+    check(true, "live compositor stream delivers an actual page frame");
+    await panel.waitForFunction(
+      () => document.querySelector("#interface-snapshot-page")?.textContent?.includes("Proto Inspector manual test page") === true,
+      { timeout: 10_000 },
+    );
+    check(true, "live page observer reads title and page text");
 
     // Produce traffic from the page.
     await page.evaluate(() => window.sendLogin());

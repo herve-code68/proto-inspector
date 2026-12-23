@@ -18,6 +18,9 @@ export interface ConnectionInfo {
   readonly closedAt?: number;
   readonly errorMessage?: string;
   readonly handshakeStatus?: number;
+  /** Peer endpoint reported by Chrome for this WebSocket, when available. */
+  readonly remoteAddress?: string;
+  readonly remotePort?: number;
   readonly protocol?: string;
   readonly extensions?: string;
 }

@@ -109,14 +109,33 @@
     else ws.addEventListener("open", send, { once: true });
   }
 
+  function sendMarker59() {
+    const ws = openSocket();
+    const payload = new Uint8Array(59);
+    const send = () => {
+      ws.send(payload);
+      log(`sent marker ${payload.length}B`);
+    };
+    if (ws.readyState === 1) send();
+    else ws.addEventListener("open", send, { once: true });
+  }
+
   document.getElementById("connect").addEventListener("click", () => openSocket());
   document.getElementById("login").addEventListener("click", sendLogin);
   document.getElementById("chat").addEventListener("click", sendChat);
   document.getElementById("malformed").addEventListener("click", sendMalformed);
+  document.getElementById("marker59").addEventListener("click", sendMarker59);
 
   window.openSocket = openSocket;
   window.sendLogin = sendLogin;
   window.sendChat = sendChat;
   window.sendMalformed = sendMalformed;
+  window.sendMarker59 = sendMarker59;
+  document.getElementById("cashout-control").addEventListener("click", () => {
+    window.cashoutClickCount = (window.cashoutClickCount || 0) + 1;
+    const button = document.getElementById("cashout-control");
+    button.textContent = "Cashed out 164 RWF";
+    button.style.backgroundColor = "rgb(0, 200, 0)";
+  });
   window.protoInspectorTest = { encodeLoginRequest, encodeChatMessage };
 })();

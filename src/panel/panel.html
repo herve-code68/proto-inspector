@@ -18,9 +18,46 @@
     <nav class="view-tabs" role="tablist" aria-label="Panel views">
       <button type="button" role="tab" class="view-tab is-active" id="tab-capture"
               data-view="capture" aria-selected="true" aria-controls="view-capture">Capture</button>
+      <button type="button" role="tab" class="view-tab" id="tab-compare"
+              data-view="compare" aria-selected="false" aria-controls="view-compare">Compare sessions</button>
       <button type="button" role="tab" class="view-tab" id="tab-settings"
               data-view="settings" aria-selected="false" aria-controls="view-settings">Settings</button>
+      <button type="button" role="tab" class="view-tab" id="tab-network" data-view="network" aria-selected="false" aria-controls="view-network">Network Monitor</button>
+      <button type="button" role="tab" class="view-tab" id="tab-correlation" data-view="correlation" aria-selected="false" aria-controls="view-correlation">76-byte Trace</button>
     </nav>
+
+    <section class="view" id="view-network" role="tabpanel" aria-labelledby="tab-network" hidden>
+      <h1>Network Monitor</h1>
+      <p>TLS records and decrypted WebSocket frames from this browser session. Open a checked record to inspect the frame bytes mapped to it.</p>
+      <div class="layout" id="network-overview"><article class="interface-snapshot"><h2>Captured events</h2><strong id="network-total">0</strong></article><article class="interface-snapshot"><h2>Layers observed</h2><strong id="network-layers">—</strong></article><article class="interface-snapshot"><h2>Packet sizes</h2><strong id="network-size-stats">—</strong></article></div>
+      <div class="filters"><input id="network-search" type="search" placeholder="Search TLS flow, address, or record…" aria-label="Search TLS records"><select id="network-layer"><option>TLS</option></select><span id="network-count">0 TLS records</span></div>
+      <div class="table-wrap"><table class="messages-table"><thead><tr><th>Time</th><th>Layer</th><th>Source</th><th>Destination</th><th>Protocol</th><th>Size</th><th>Connection / record ID</th><th>Decryption</th><th>Details</th></tr></thead><tbody id="network-events"></tbody></table></div>
+    </section>
+
+    <section class="view" id="view-correlation" role="tabpanel" aria-labelledby="tab-correlation" hidden>
+      <h1>76-byte Message Trace</h1>
+      <p>Incoming 76-byte WebSocket frames. Exact matches require a locally decrypted payload hash; otherwise the trace labels traffic as a timing candidate.</p>
+      <p class="muted" id="trace-decryption-status">TLS decryption is off. Start the dedicated Proto Inspector TLS launcher to enable exact payload fingerprint matching.</p>
+      <div class="trace-layout">
+        <section class="correlation-panel trace-messages">
+          <h2>Received 76-byte messages</h2>
+          <div class="table-wrap"><table class="messages-table"><thead><tr><th>Time</th><th>WebSocket connection</th><th>Connection ID</th><th>Match</th></tr></thead><tbody id="correlation-messages"></tbody></table></div>
+          <p class="empty" id="correlation-empty">No incoming 76-byte messages captured yet.</p>
+        </section>
+        <section class="correlation-panel trace-evidence">
+          <h2 id="trace-selected-title">Select a 76-byte message</h2>
+          <p id="correlation-explanation">Matching network events will appear here.</p>
+          <div class="trace-layer-tabs" role="tablist" aria-label="Related network layers">
+            <button type="button" class="trace-layer-tab is-active" data-layer="DNS">DNS <span id="trace-count-dns">0</span></button>
+            <button type="button" class="trace-layer-tab" data-layer="IP">IP <span id="trace-count-ip">0</span></button>
+            <button type="button" class="trace-layer-tab" data-layer="TCP">TCP <span id="trace-count-tcp">0</span></button>
+            <button type="button" class="trace-layer-tab" data-layer="TLS">TLS <span id="trace-count-tls">0</span></button>
+          </div>
+          <div class="table-wrap"><table class="messages-table"><thead><tr><th>Time</th><th>Source</th><th>Destination</th><th>Size</th><th>TCP connection ID</th><th>Record ID</th><th>Details</th></tr></thead><tbody id="trace-events"></tbody></table></div>
+          <p class="muted" id="trace-limit-note">Exact evidence lists the TLS records and TCP segments that carried the decrypted frame. TCP segment sizes are not WebSocket message sizes. DNS can only be linked by matching the resolved peer address.</p>
+        </section>
+      </div>
+    </section>
 
     <section class="view" id="view-capture" role="tabpanel" aria-labelledby="tab-capture">
     <div class="capture-toolbar">
@@ -31,6 +68,27 @@
       <button type="button" id="btn-export" class="btn">Export JSON</button>
     </div>
     <div class="notice notice--error" id="error-banner" role="alert" hidden></div>
+    <section class="interface-snapshot" id="interface-snapshot" aria-label="Live page view">
+      <h2 id="interface-snapshot-page">Live page view</h2>
+      <p id="interface-snapshot-stake" aria-live="polite">Start capture to inspect the current page.</p>
+      <article class="rule-proof" id="rule-proof" data-outcome="waiting" aria-label="59-byte rule proof" aria-live="polite">
+        <div class="rule-proof__heading">
+          <strong id="rule-proof-status">Waiting for page hook status</strong>
+          <span>Live action evidence</span>
+        </div>
+        <dl>
+          <div><dt>Received frame</dt><dd id="rule-proof-frame">No matching frame yet</dd></div>
+          <div><dt>Page read</dt><dd id="rule-proof-page">Waiting for page state</dd></div>
+          <div><dt>Control action</dt><dd id="rule-proof-action">No action yet</dd></div>
+          <div><dt>Result</dt><dd id="rule-proof-result">Waiting</dd></div>
+        </dl>
+      <p id="rule-observation">Hook status will show how many page WebSockets are observed; worker-owned sockets are not visible to the page-side fast path.</p>
+      </article>
+      <img id="live-page-frame" alt="Live view of the inspected webpage" hidden />
+      <details open><summary>Page text</summary><pre id="interface-snapshot-text"></pre></details>
+      <details open><summary>Visible controls</summary><ul id="interface-controls"></ul></details>
+      <small>Start capture, then reload the inspected page so the hook runs before the site's scripts create WebSockets. The status shows whether page-created sockets are hooked; worker-owned sockets require a different path. The page-side click may affect a live wager and cannot confirm server settlement.</small>
+    </section>
 
     <main class="layout">
       <aside class="connections" aria-label="WebSocket connections">
@@ -142,6 +200,35 @@
         </div>
       </section>
     </main>
+    </section>
+
+    <section class="view comparison-view" id="view-compare" role="tabpanel" aria-labelledby="tab-compare" hidden>
+      <div class="comparison-toolbar">
+        <div>
+          <h2>Read-only WebSocket timing comparison</h2>
+          <p id="compare-primary-label">Session A: current inspected tab</p>
+        </div>
+        <label class="field field--inline">
+          <span class="field__label">Session B · open web tab</span>
+          <select id="compare-tab-select"><option value="">Choose another open tab</option></select>
+        </label>
+        <button type="button" class="btn" id="btn-compare-refresh">Refresh tabs</button>
+        <button type="button" class="btn btn--primary" id="btn-compare-start" aria-label="Start capture for Session B">Start Session B</button>
+        <button type="button" class="btn" id="btn-compare-stop" disabled>Stop</button>
+      </div>
+      <p class="comparison-note" id="compare-status">Choose another open web tab. Session B is captured without auto-actions.</p>
+      <div class="comparison-stats" aria-live="polite">
+        <div><span>Matched frames</span><strong id="compare-matched">0</strong></div>
+        <div><span>Average B delay</span><strong id="compare-average">—</strong></div>
+        <div><span>Latest B delay</span><strong id="compare-latest">—</strong></div>
+      </div>
+      <div class="comparison-table-wrap">
+        <table class="comparison-table">
+          <thead><tr><th>#</th><th>Frame</th><th>Dir</th><th>Bytes</th><th>Session A</th><th>Session B</th><th>B − A</th></tr></thead>
+          <tbody id="compare-rows"></tbody>
+        </table>
+        <p class="empty" id="compare-empty">No matching frames yet. Both tabs must send the same frame shapes.</p>
+      </div>
     </section>
 
     <section class="view" id="view-settings" role="tabpanel" aria-labelledby="tab-settings" hidden>

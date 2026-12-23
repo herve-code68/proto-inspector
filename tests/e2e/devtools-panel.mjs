@@ -95,8 +95,6 @@ try {
     window.protoInspectorTabId = id;
     window.dispatchEvent(new CustomEvent("proto-inspector:tab-id", { detail: id }));
   }, tabId);
-  await panel.waitForSelector("#btn-start:not([disabled])", { timeout: 10_000 });
-  await panel.click("#btn-start");
   await panel.waitForFunction(() => document.querySelector("#status-dot")?.dataset.state === "capturing", {
     timeout: 15_000,
   });

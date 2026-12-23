@@ -42,8 +42,11 @@ Then in Chrome:
    pick a message type in the detail pane and press **Decode**.
 
 To try it without your own target, run `npm run sample-server` and open
-`http://127.0.0.1:8787/`. That page sends real protobuf frames built with the bundled sample
-schemas.
+`http://127.0.0.1:8787/`. The local page sends protobuf frames built with the bundled sample
+schemas. To see the 59-byte action proof, start capture in Proto Inspector, then click **Send
+59-byte test frame** on the page. The local simulator changes its button to “Cashed out”; the
+Capture view records the frame id, page evidence, clicked control, and action result. This fixture
+is local only and does not place a real wager.
 
 ### Reloading after a code change
 
@@ -109,9 +112,9 @@ and `message` events without modifying payloads, and register it as `page-hook` 
 
 ### What capture does not cover
 
-- **Web Workers and Service Workers.** `chrome.debugger` attaches to a *tab* target, and
-  sockets opened inside dedicated, shared, or service workers are separate targets. Do not
-  rely on them appearing here; this extension does not subscribe to worker targets.
+- **Worker WebSockets.** Dedicated, shared, and service worker targets are attached when Chrome
+  reports them for the inspected tab, and their Network events are captured read-only. Some
+  browser-managed or already-running worker targets may not be exposed to the tab debugger.
 - **`chrome://`, `devtools://`, and Web Store pages.** Cannot be inspected.
 - **Traffic before the panel attached.** Only frames after `Network.enable` are delivered.
 - **Tabs other than the inspected one.** Each DevTools panel attaches only to its own tab.
@@ -130,6 +133,16 @@ arriving while you edit settings.
 
 The capture controls (**Start capture**, **Stop**, **Pause**, **Clear**, **Export JSON**) sit
 at the top of this tab, next to the data they act on.
+
+Starting capture also reads the inspected page title, URL, visible text, and visible controls.
+The page view updates from DOM change events while capture runs, without polling. Use the control list to click a page element; controls
+whose labels mention wagers require an extra confirmation. Page text and controls stay in panel
+memory and are not exported. The 59-byte rule installs a page-side WebSocket message hook and
+clicks Cash Out only when exactly one visible enabled control is present. Start capture before
+reloading the inspected page so the hook is installed before page scripts create their sockets.
+The rule proof reports how many document WebSockets the hook observes; sockets created inside
+workers are captured but are not visible to this page-side fast path. The hook clicks once per
+active page state; it may affect a live wager and cannot confirm server settlement.
 
 - **Connections**: URL, state (`connecting` / `open` / `closed` / `error`), discovery time,
   and send/receive counts. Select one to filter. The loaded schema count is shown in Settings.
@@ -464,6 +477,24 @@ instead of using protobufjs's `Function()`-based one.
 ---
 
 ## Known limitations
+
+### Native network monitor (Linux)
+
+The optional built-in native monitor uses Linux `AF_PACKET` sockets and Chrome Native Messaging. Build and register it with `scripts/install-native-linux.sh chrome <extension-id>` (or `chromium` / `chrome-for-testing`); find the ID at `chrome://extensions`. Packet capture requires `CAP_NET_RAW`; after installation, grant it using the printed `setcap` command, then restart the browser and reload Proto Inspector. Without the host or capability, the native monitor reports an error and WebSocket capture remains available.
+
+It reports IP/TCP/UDP metadata, DNS names and A/AAAA answers visible on the interface, and TLS record version/length metadata. TLS payloads remain encrypted. IP lengths use the declared IP total/payload length and are bounded by the captured frame; VLAN and offload behavior can still affect what the interface exposes. Direction is inferred from local interface addresses and can be ambiguous with tunnels, NAT, or loopback. This Linux implementation is not available on Windows/macOS yet. The Network Monitor panel shows live events; events are not persisted.
+
+### TCP to WebSocket correlation
+
+The separate **TCP ↔ WebSocket Correlation** view lists retained browser-observed messages (default size filters: 76 and 98 bytes), TCP connection metadata, and TLS records. The native monitor reconstructs TCP stream offsets, detects retransmissions and out-of-order segments, and maps TLS record byte ranges back to contributing TCP segments.
+
+Correlation is labeled **exact**, **partial**, **candidate**, **temporal**, or **unavailable**. The normal extension/native setup cannot prove which decrypted WSS frame belongs to a TLS record. For local testing, `scripts/launch-proto-inspector-tls.sh` starts a separate Chrome for Testing profile with Chromium's `--ssl-key-log-file` option. The native monitor reads that private key log locally, decrypts supported TLS 1.3 AES-GCM records, reassembles WebSocket frames, and emits only a SHA-256 payload fingerprint plus the frame's TLS-record and TCP-segment provenance. Proto Inspector hashes Chrome's delivered binary frame and marks it exact only when the digest, length, direction, endpoint, and timing agree. TLS plaintext is not sent to the extension or displayed. The key-log directory is mode 0700, the file is mode 0600, and the launcher deletes it when its dedicated browser exits normally; Linux's runtime directory also clears it at logout/reboot. TLS key logging records secrets for all TLS connections made by that dedicated browser, so use it only for the test session. Its separate Chrome profile retains its own cookies and browsing state.
+
+Build the extension first, install/register the native host for Chrome for Testing, and grant the helper `CAP_NET_RAW` as described above. Then run `scripts/launch-proto-inspector-tls.sh`; it uses a separate browser profile, so sign in there if needed, open the owned test page, start capture before the WebSocket connects, and reload the page. TLS decryption currently supports TLS 1.3 AES-128-GCM and AES-256-GCM. TLS 1.2, ChaCha20-Poly1305, compressed WebSocket frames, frames over 1 MiB, and worker-owned sockets are not exact-match capable. If repeated identical frames leave multiple equally close candidates, Proto Inspector reports ambiguity instead of claiming a unique occurrence.
+
+To add a persistent desktop-menu entry for the dedicated TLS launcher, run `scripts/install-proto-inspector-tls-launcher.sh`. Each launch still creates a private temporary TLS key log and removes it when that Chrome session exits normally.
+
+The matched payload fingerprint proves that the decrypted WebSocket payload bytes equal Chrome's delivered frame. Its linked TLS records and TCP segments are the observed transport carriers. It does not claim that one TCP packet contains one WebSocket frame: a frame can span records and segments, and a segment can carry bytes from multiple records.
 
 - **Workers are not captured.** Sockets opened in dedicated, shared, or service workers are
   not reported by the tab-level debugger attachment.

@@ -40,17 +40,18 @@ const html = await readFile(path.join(root, "tests", "tab-hook", "index.html"), 
 const appjs = await readFile(path.join(root, "tests", "tab-hook", "app.js"), "utf8");
 
 const server = http.createServer((req, res) => {
-  if (req.url === "/app.js") {
+  const pathname = new URL(req.url ?? "/", `http://${HOST}`).pathname;
+  if (pathname === "/app.js") {
     res.writeHead(200, { "content-type": "text/javascript; charset=utf-8" });
     res.end(appjs);
     return;
   }
-  if (req.url === "/" || req.url === "/index.html") {
+  if (pathname === "/" || pathname === "/index.html") {
     res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
     res.end(html);
     return;
   }
-  if (req.url === "/fixtures/chat-unicode.bin") {
+  if (pathname === "/fixtures/chat-unicode.bin") {
     const bytes = types.ChatMessage.encode(
       types.ChatMessage.fromObject({
         sender_id: protobuf.util.Long.fromString("42"),

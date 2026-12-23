@@ -10,6 +10,9 @@
  */
 
 import { base64ToBytes, hexDump } from "../shared/bytes";
+import { compareFrames } from "../capture/compare-frames";
+import { correlateNetworkEvent } from "../capture/network-correlation";
+import { correlateTcpToWebSocket } from "../capture/tcp-ws-correlation";
 import type { ConnectionInfo, FrameMetadata } from "../shared/model";
 import {
   portNameForTab,
@@ -22,6 +25,7 @@ import {
   type WorkerResponse,
 } from "../shared/protocol";
 import { attachSearchableSelect, refreshSearchableSelect } from "./searchable-select";
+import { classifyStakeText } from "./page-signals";
 import { isNoiseFile, relativeProtoPath as resolveRelativePath } from "./schema-files";
 import {
   decodeFrame,
@@ -56,6 +60,14 @@ import {
 
 const MAX_RENDERED_ROWS = 500;
 const MAX_WAIT_MS = 10_000;
+const LIVE_RENDER_INTERVAL_MS = 200;
+const MAX_TRACE_FLOWS = 8;
+const MAX_TRACE_EVENTS_PER_FLOW = 5_000;
+const MAX_TRACE_DNS_PER_HOST = 100;
+const MAX_TRACE_DNS_HOSTS = 64;
+let correlationRenderTimer: number | null = null;
+let networkRenderTimer: number | null = null;
+type CapturedNetworkEvent = Extract<WorkerEvent, { type: "network-layer-event" }> ["event"];
 
 const el = <T extends HTMLElement>(id: string): T => {
   const node = document.getElementById(id);
@@ -73,9 +85,17 @@ interface PanelState {
   status: CaptureStatus | null;
   connections: Map<string, ConnectionRecord>;
   frames: FrameMetadata[];
+  networkEvents: CapturedNetworkEvent[];
+  traceFlowHistory: Map<string, CapturedNetworkEvent[]>;
+  traceDnsHistory: Map<string, CapturedNetworkEvent[]>;
+  webSocketFlowHints: Map<string, string>;
+  selectedCorrelationId: string | null;
+  selectedTraceLayer: "DNS" | "IP" | "TCP" | "TLS";
   selectedConnectionId: string | null;
   selectedFrameId: string | null;
   payloads: Map<string, FramePayloadResponse>;
+  payloadHashes: Map<string, string>;
+  tlsDecryptionReady: boolean;
   settings: Settings;
   schema: SchemaLoadResult | null;
   protoFiles: ProtoFile[];
@@ -102,6 +122,20 @@ interface PanelState {
   /** Opcode → types declared by the loaded schema's enum comments. */
   opcodes: OpcodeRegistry;
   renderedRowCount: number;
+  interfaceSnapshot: {
+    readonly capturedAt: number;
+    readonly title: string;
+    readonly url: string;
+    readonly visibleText: string;
+    readonly controls: readonly { sessionId:string | null; executionContextId:number; index:number; kind:string; label:string; value:string; color:string; disabled:boolean }[];
+  } | null;
+  livePageFrame: string | null;
+  comparePort: chrome.runtime.Port | null;
+  compareTabId: number | null;
+  compareFrames: FrameMetadata[];
+  compareStartedAt: number | null;
+  compareTitle: string;
+  compareAttached: boolean;
 }
 
 const state: PanelState = {
@@ -110,9 +144,17 @@ const state: PanelState = {
   status: null,
   connections: new Map(),
   frames: [],
+  networkEvents: [],
+  traceFlowHistory: new Map(),
+  traceDnsHistory: new Map(),
+  webSocketFlowHints: new Map(),
+  selectedCorrelationId: null,
+  selectedTraceLayer: "DNS",
   selectedConnectionId: null,
   selectedFrameId: null,
   payloads: new Map(),
+  payloadHashes: new Map(),
+  tlsDecryptionReady: false,
   settings: {
     retentionLimit: 500,
     framePrefix: "auto",
@@ -133,6 +175,14 @@ const state: PanelState = {
   shapes: new Map(),
   opcodes: new Map(),
   renderedRowCount: 0,
+  interfaceSnapshot: null,
+  livePageFrame: null,
+  comparePort: null,
+  compareTabId: null,
+  compareFrames: [],
+  compareStartedAt: null,
+  compareTitle: "",
+  compareAttached: false,
 };
 
 /* ------------------------------------------------------------------ */
@@ -189,6 +239,10 @@ function connect(tabId: number): void {
     renderStatus();
   });
   send({ type: "request-snapshot" });
+  // Opening this DevTools panel is the user's explicit request to inspect the
+  // current page. Start capture automatically so the live page view is ready
+  // without a second button press.
+  send({ type: "start-capture", mode: "cdp" });
 }
 
 function send(request: PanelRequest): void {
@@ -215,6 +269,7 @@ function handleWorkerMessage(message: WorkerResponse | WorkerEvent): void {
       state.status = message.status;
       applyStatusRetention(message.status.retentionLimit);
       renderStatus();
+      if (!state.interfaceSnapshot) renderInterfaceSnapshot();
       return;
     }
     case "connection-added":
@@ -223,35 +278,51 @@ function handleWorkerMessage(message: WorkerResponse | WorkerEvent): void {
       if (!state.selectedConnectionId) state.selectedConnectionId = message.record.connection.id;
       renderConnections();
       renderFilterOptions();
+      scheduleTcpWsCorrelationRender();
       return;
     }
     case "frame-added": {
       state.frames.push(message.frame);
       state.payloads.set(message.payload.id, message.payload);
+      if (message.frame.direction === "receive" && message.frame.size === 76) {
+        hashTraceFrame(message.frame, message.payload);
+      }
       trimLocalFrames();
       if (passesFilters(message.frame)) appendRow(message.frame);
       updateMessageCount();
       renderStatus();
+      if (state.comparePort) renderComparison();
+      scheduleTcpWsCorrelationRender();
       return;
     }
     case "frames-cleared": {
       state.frames = [];
       state.payloads.clear();
+      state.payloadHashes.clear();
       state.chosenTypes.clear();
       state.forcedDecodes.clear();
       state.outcomes.clear();
       state.shapes.clear();
+      state.traceFlowHistory.clear();
+      state.traceDnsHistory.clear();
+      state.webSocketFlowHints.clear();
       state.selectedFrameId = null;
       renderMessages();
       renderDetail();
       updateMessageCount();
       renderStatus();
+      scheduleTcpWsCorrelationRender();
       return;
     }
     case "capture-reset": {
       state.connections.clear();
       state.frames = [];
+      state.networkEvents = [];
+      state.traceFlowHistory.clear();
+      state.traceDnsHistory.clear();
+      state.webSocketFlowHints.clear();
       state.payloads.clear();
+      state.payloadHashes.clear();
       state.chosenTypes.clear();
       state.forcedDecodes.clear();
       state.selectedConnectionId = null;
@@ -262,6 +333,7 @@ function handleWorkerMessage(message: WorkerResponse | WorkerEvent): void {
       renderDetail();
       updateMessageCount();
       renderStatus();
+      scheduleTcpWsCorrelationRender();
       return;
     }
     case "frame-payload": {
@@ -269,6 +341,84 @@ function handleWorkerMessage(message: WorkerResponse | WorkerEvent): void {
       // The row could not name a type before its payload arrived.
       refreshRow(message.id);
       if (state.selectedFrameId === message.id) renderDetail();
+      return;
+    }
+    case "page-view": {
+      state.interfaceSnapshot = {
+        capturedAt: message.capturedAt,
+        title: message.title,
+        url: message.url,
+        visibleText: message.visibleText,
+        controls: message.controls,
+      };
+      renderInterfaceSnapshot();
+      return;
+    }
+    case "network-layer-event": {
+      const ev=message.event;
+      state.networkEvents.push(ev);if(state.networkEvents.length>5000)state.networkEvents.splice(0,state.networkEvents.length-5000);
+      rememberTraceNetworkEvent(ev);
+      scheduleNetworkMonitorRender();
+      scheduleTcpWsCorrelationRender();
+      return;
+    }
+    case "native-monitor-status": {
+      state.tlsDecryptionReady = message.tlsDecryptionReady;
+      el<HTMLElement>("trace-decryption-status").textContent = message.tlsDecryptionReady
+        ? "TLS key logging active locally. Supported TLS 1.3 AES-GCM WebSocket frames are fingerprint matched; key material stays on this device."
+        : "TLS decryption is off. Start the dedicated Proto Inspector TLS launcher to enable exact payload fingerprint matching.";
+      scheduleTcpWsCorrelationRender();
+      return;
+    }
+    case "page-screen-frame": {
+      state.livePageFrame = message.dataUrl;
+      const screen = el<HTMLImageElement>("live-page-frame");
+      screen.src = message.dataUrl;
+      screen.hidden = false;
+      return;
+    }
+    case "page-action-status": {
+      const location = message.latestOrigin
+        ? `${message.latestOrigin} · ${message.latestFrameIsTop ? "main frame" : "embedded frame"}`
+        : "No instrumented page frame";
+      const socketSummary = message.socketCount === 0
+        ? "No page-created WebSockets observed yet."
+        : `Observed ${message.socketCount} page-created WebSocket${message.socketCount === 1 ? "" : "s"} (${message.topLevelSocketCount} main, ${message.embeddedSocketCount} embedded).`;
+      el<HTMLElement>("rule-proof-status").textContent = message.frameCount > 0
+        ? "Page hook armed"
+        : "Page hook not active";
+      el<HTMLElement>("rule-proof-frame").textContent = `${message.frameCount} page frame${message.frameCount === 1 ? "" : "s"} instrumented`;
+      el<HTMLElement>("rule-proof-page").textContent = location;
+      el<HTMLElement>("rule-proof-action").textContent = "Waiting for a received 59-byte message";
+      el<HTMLElement>("rule-proof-result").textContent = socketSummary;
+      el<HTMLParagraphElement>("rule-observation").textContent = message.socketCount === 0
+        ? "Reload the inspected page after capture starts so the hook can wrap WebSockets before they are created. If capture sees traffic but this count stays zero, the socket may be worker-owned."
+        : `${socketSummary} Waiting for a 59-byte message. Worker-owned WebSockets are captured but cannot use this page-side fast path.`;
+      return;
+    }
+    case "rule-observation": {
+      const proof = el<HTMLElement>("rule-proof");
+      proof.dataset.outcome = message.outcome;
+      const outcome = message.outcome === "triggered"
+        ? "Cash Out clicked"
+        : message.outcome === "action-skipped"
+          ? "Action skipped"
+          : message.outcome === "unknown"
+            ? "Page state unknown"
+            : message.outcome.toUpperCase();
+      el<HTMLElement>("rule-proof-status").textContent = outcome;
+      el<HTMLElement>("rule-proof-frame").textContent = `#${message.frameId} · ${message.direction.toUpperCase()} · ${message.size} bytes · ${new Date(message.capturedAt).toLocaleTimeString()}`;
+      const pageAge = message.pageStateAgeMs === null ? "unknown" : `${message.pageStateAgeMs} ms old`;
+      el<HTMLElement>("rule-proof-page").textContent = `${message.pageSignal}${message.pageEvidence ? ` · “${message.pageEvidence}”` : ""} · ${pageAge}`;
+      el<HTMLElement>("rule-proof-action").textContent = message.actionLabel ?? "No control clicked";
+      const actionTiming = message.actionDurationMs === null
+        ? "Page-side handling: not run"
+        : `Page-side handling: ${message.actionDurationMs.toFixed(3)} ms · Cash Out target ${message.clickTargetFound ? "found and clicked" : "gone or unavailable"}`;
+      const completedAt = message.actionCompletedAt === null ? "" : ` at ${new Date(message.actionCompletedAt).toLocaleTimeString()}`;
+      const startedAt = message.actionStartedAt === null ? "" : ` · started ${new Date(message.actionStartedAt).toLocaleTimeString()}`;
+      el<HTMLElement>("rule-proof-result").textContent = `${message.reason}${startedAt}${completedAt}`;
+      el<HTMLParagraphElement>("rule-observation").textContent =
+        `WebSocket message to page click dispatch: ${message.decisionLatencyMs.toFixed(3)} ms · ${actionTiming}. This does not measure server-side wager settlement.`;
       return;
     }
     case "error": {
@@ -280,11 +430,410 @@ function handleWorkerMessage(message: WorkerResponse | WorkerEvent): void {
   }
 }
 
+function renderNetworkMonitor(): void {
+  const events=state.networkEvents;const layer=el<HTMLSelectElement>("network-layer").value;const query=el<HTMLInputElement>("network-search").value.toLowerCase();
+  const counts=new Map<string,number>();for(const e of events)counts.set(e.layer,(counts.get(e.layer)??0)+1);
+  el<HTMLElement>("network-total").textContent=String(events.length);el<HTMLElement>("network-layers").textContent=[...counts].map(([k,v])=>`${k} ${v}`).join(" · ")||"—";
+  const sizes=events.map(e=>e.length).filter(Number.isFinite);const avg=sizes.length?sizes.reduce((a,b)=>a+b,0)/sizes.length:0;el<HTMLElement>("network-size-stats").textContent=sizes.length?`min ${Math.min(...sizes)} · avg ${avg.toFixed(1)} · max ${Math.max(...sizes)} B`:"—";
+  const tbody=el<HTMLTableSectionElement>("network-events");tbody.replaceChildren();
+  if(layer==="WebSocket") {
+    const conns=[...state.connections.values()].filter(c=>c.connection.url.toLowerCase().includes(query));
+    for(const c of conns.slice(-1000).reverse()){const row=document.createElement("tr");for(const value of [new Date(c.connection.discoveredAt).toLocaleTimeString(),"WebSocket",c.connection.url,"—",c.connection.state,`${c.sent+c.received} frames`,`${c.sent} sent · ${c.received} received`]){const cell=document.createElement("td");cell.textContent=value;row.append(cell)}tbody.append(row)}
+    el<HTMLElement>("network-count").textContent=`${conns.length} WebSocket connections`;return;
+  }
+  if(layer==="Size Analysis") {
+    const groups=[...events.map(e=>({layer:e.layer,size:e.length})),...state.frames.map(f=>({layer:"WebSocket frame",size:f.size}))].filter(x=>x.layer.toLowerCase().includes(query));
+    const limits=[64,128,256,512,1024,4096,16384,Infinity];const labels=["0–63 B","64–127 B","128–255 B","256–511 B","512–1023 B","1–4 KiB","4–16 KiB",">16 KiB"];
+    const rows=groups.map(g=>({layer:g.layer,bucket:labels[limits.findIndex(n=>g.size<n)],size:g.size}));
+    const countsBy=new Map<string,number>();for(const r of rows){const k=`${r.layer} · ${r.bucket}`;countsBy.set(k,(countsBy.get(k)??0)+1)}
+    for(const [key,count] of countsBy){const [kind,bucket]=key.split(" · ");const row=document.createElement("tr");for(const value of ["Size bucket",kind??"",bucket??"","—","count",String(count),`of ${rows.length} observations`]){const cell=document.createElement("td");cell.textContent=value;row.append(cell)}tbody.append(row)}
+    el<HTMLElement>("network-count").textContent=`${rows.length} size observations · native and WebSocket sizes kept separate`;return;
+  }
+  if(!layer) {
+    const timeline=[...events.map(event=>({at:Date.parse(event.timestamp),kind:"native" as const,event})),...state.frames.map(frame=>({at:frame.timestamp,kind:"ws" as const,frame}))].filter(item=>{
+      if(item.kind==="native") return [item.event.layer,item.event.source,item.event.destination,item.event.protocol,item.event.query,...(item.event.addresses??[])].join(" ").toLowerCase().includes(query);
+      const conn=state.connections.get(item.frame.connectionId);return `${conn?.connection.url??""} ${item.frame.direction} ${item.frame.messageType??""}`.toLowerCase().includes(query);
+    }).sort((a,b)=>b.at-a.at).slice(0,1000);
+    for(const item of timeline){const row=document.createElement("tr");let values:string[];
+      if(item.kind==="native"){const e=item.event;values=[new Date(item.at).toLocaleTimeString(),e.layer,e.source+(e.sourcePort?`:${e.sourcePort}`:""),e.destination+(e.destinationPort?`:${e.destinationPort}`:""),e.protocol,`${e.length} B`,e.tcpConnectionId??"—",`packet metadata; ${e.flags??""} ${e.tlsVersion??""} ${e.query??""}`]}
+      else {const f=item.frame;values=[new Date(f.timestamp).toLocaleTimeString(),"WebSocket",state.connections.get(f.connectionId)?.connection.url??f.connectionId,"—",f.direction.toUpperCase(),`${f.size} B`,f.connectionId,`frame ${f.id}; ${f.messageType??f.decodeStatus}`]}
+      for(const value of values){const cell=document.createElement("td");cell.textContent=value;row.append(cell)}tbody.append(row)
+    }
+    el<HTMLElement>("network-count").textContent=`${timeline.length} timeline events · ${events.length} native + ${state.frames.length} WebSocket retained`;return;
+  }
+  const filtered=events.filter(e=>layer!=="Size Analysis"&&layer===e.layer&&[e.layer,e.source,e.destination,e.protocol,e.query,...(e.addresses??[])].join(" ").toLowerCase().includes(query)).slice(-1000).reverse();
+  for(const ev of filtered){
+    const corr=correlateNetworkEvent(ev,[...state.connections.values()].map(x=>({url:x.connection.url,discoveredAt:x.connection.discoveredAt})),events);
+    const row=document.createElement("tr");
+    const decodedFrames = ev.layer === "TLS" ? events.filter((candidate) => candidate.layer === "WebSocket" && candidate.tcpConnectionId === ev.tcpConnectionId && candidate.webSocketTlsRecords?.some((record) => record.start === ev.tlsRecordStart && record.end === ev.tlsRecordEnd)) : [];
+    const decryptedMark = ev.layer === "TLS" ? (decodedFrames.length ? `✓ decrypted (${decodedFrames.length})` : "Encrypted") : "";
+    for(const value of [new Date(ev.timestamp).toLocaleTimeString(),ev.layer,ev.source+(ev.sourcePort?`:${ev.sourcePort}`:""),ev.destination+(ev.destinationPort?`:${ev.destinationPort}`:""),ev.protocol,`${ev.length} B`,ev.tcpConnectionId??"—",decryptedMark]) {const cell=document.createElement("td");cell.textContent=value;row.append(cell)}
+    const cell=document.createElement("td");const details=document.createElement("details");const summary=document.createElement("summary");summary.textContent="Inspect";const pre=document.createElement("pre");pre.textContent=JSON.stringify({...ev,...(decodedFrames.length?{decryptedWebSocketFrames:decodedFrames.map((frame)=>({length:frame.webSocketPayloadLength,opcode:frame.webSocketOpcode,payloadHex:frame.webSocketPayloadHex,tcpConnectionId:frame.tcpConnectionId,tlsRecords:frame.webSocketTlsRecords,tcpSegments:frame.tcpProvenance}))}:{}) ,possibleWebSocketCorrelations:corr},null,2);details.append(summary,pre);cell.append(details);row.append(cell);tbody.append(row);
+  }
+  el<HTMLElement>("network-count").textContent=`${filtered.length} displayed · ${events.length} retained`;
+}
+
+function correlationForFrame(frame: FrameMetadata) {
+  const connection = state.connections.get(frame.connectionId)?.connection;
+  let host = "";
+  try { host = new URL(connection?.url ?? "").hostname.toLowerCase().replace(/\.$/, ""); } catch { /* No hostname. */ }
+  const dnsHistory = host ? state.traceDnsHistory.get(host) ?? [] : [];
+  const preferredTcpConnectionId = state.webSocketFlowHints.get(frame.connectionId);
+  return correlateTcpToWebSocket({
+    ...frame,
+    connectionUrl: connection?.url ?? null,
+    ...(connection?.remoteAddress ? { remoteAddress: connection.remoteAddress } : {}),
+    ...(connection?.remotePort !== undefined ? { remotePort: connection.remotePort } : {}),
+    ...(preferredTcpConnectionId ? { preferredTcpConnectionId } : {}),
+    ...(state.payloadHashes.has(frame.id) ? { webSocketPayloadHash: state.payloadHashes.get(frame.id)! } : {}),
+  }, [...state.connections.values()].map((record) => record.connection), [...new Set([...state.networkEvents, ...dnsHistory])]);
+}
+
+function hashTraceFrame(frame: FrameMetadata, payload: FramePayloadResponse): void {
+  if (!globalThis.crypto?.subtle || frame.direction !== "receive" || frame.size !== 76) return;
+  const bytes = base64ToBytes(payload.base64);
+  if (bytes.byteLength !== frame.size) return;
+  const digestInput = new Uint8Array(bytes.byteLength);
+  digestInput.set(bytes);
+  void crypto.subtle.digest("SHA-256", digestInput.buffer).then((digest) => {
+    const hash = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
+    state.payloadHashes.set(frame.id, hash);
+    rememberTraceFlowForMessage(frame);
+    scheduleTcpWsCorrelationRender();
+  }).catch(() => { /* WebCrypto may be unavailable in an older DevTools host. */ });
+}
+
+function rememberTraceFlowForMessage(frame: FrameMetadata): void {
+  if (frame.direction !== "receive" || frame.size !== 76) return;
+  const result = correlationForFrame(frame);
+  if (result.connectionId && result.status !== "unavailable") {
+    state.webSocketFlowHints.set(frame.connectionId, result.connectionId);
+    rememberTraceFlow(result.connectionId);
+  }
+}
+
+function rememberTraceFlow(flowId: string): void {
+  if (state.traceFlowHistory.has(flowId)) return;
+  const history = state.networkEvents.filter((event) =>
+    event.tcpConnectionId === flowId && ["IP", "TCP", "TLS"].includes(event.layer),
+  ).slice(-MAX_TRACE_EVENTS_PER_FLOW);
+  while (state.traceFlowHistory.size >= MAX_TRACE_FLOWS) {
+    const oldest = state.traceFlowHistory.keys().next().value as string | undefined;
+    if (oldest === undefined) break;
+    state.traceFlowHistory.delete(oldest);
+  }
+  state.traceFlowHistory.set(flowId, history);
+}
+
+function rememberTraceNetworkEvent(event: CapturedNetworkEvent): void {
+  if (event.layer === "DNS" && event.query) {
+    const host = event.query.toLowerCase().replace(/\.$/, "");
+    let history = state.traceDnsHistory.get(host);
+    if (!history) {
+      while (state.traceDnsHistory.size >= MAX_TRACE_DNS_HOSTS) {
+        const oldest = state.traceDnsHistory.keys().next().value as string | undefined;
+        if (oldest === undefined) break;
+        state.traceDnsHistory.delete(oldest);
+      }
+      history = [];
+      state.traceDnsHistory.set(host, history);
+    }
+    history.push(event);
+    if (history.length > MAX_TRACE_DNS_PER_HOST) history.splice(0, history.length - MAX_TRACE_DNS_PER_HOST);
+  }
+  if (!event.tcpConnectionId) return;
+  const history = state.traceFlowHistory.get(event.tcpConnectionId);
+  if (!history) return;
+  history.push(event);
+  if (history.length > MAX_TRACE_EVENTS_PER_FLOW) history.splice(0, history.length - MAX_TRACE_EVENTS_PER_FLOW);
+  // Refresh insertion order so a recently active flow is least likely to be evicted.
+  state.traceFlowHistory.delete(event.tcpConnectionId);
+  state.traceFlowHistory.set(event.tcpConnectionId, history);
+}
+
+function renderTcpWsCorrelation(): void {
+  const messages = state.frames.filter((frame) => frame.direction === "receive" && frame.size === 76).slice(-300).reverse();
+  const results = new Map(messages.map((frame) => [frame.id, correlationForFrame(frame)]));
+  const body = el<HTMLTableSectionElement>("correlation-messages");
+  body.replaceChildren();
+  for (const frame of messages) {
+    const result = results.get(frame.id);
+    if (!result) continue;
+    const row = document.createElement("tr");
+    row.classList.toggle("is-selected", frame.id === state.selectedCorrelationId);
+    row.dataset.correlationMessage = frame.id;
+    const values = [new Date(frame.timestamp).toLocaleTimeString(), state.connections.get(frame.connectionId)?.connection.url ?? frame.connectionId, frame.connectionId];
+    for (const value of values) { const cell = document.createElement("td"); cell.textContent = value; row.append(cell); }
+    const matchCell = document.createElement("td");
+    const status = document.createElement("span"); status.className = "correlation-status"; status.dataset.evidence = result.status; status.textContent = result.connectionId ? `${result.status === "exact" ? "Exact" : result.status === "partial" ? "Flow" : "Candidate"} ${result.connectionId}` : result.status.toUpperCase(); matchCell.append(status); row.append(matchCell);
+    row.title = `${frame.id} · 76-byte received WebSocket message`;
+    row.addEventListener("click", () => { state.selectedCorrelationId = frame.id; renderTcpWsCorrelation(); });
+    body.append(row);
+  }
+  el<HTMLElement>("correlation-empty").hidden = messages.length > 0;
+  const selected = messages.find((frame) => frame.id === state.selectedCorrelationId) ?? messages[0];
+  if (selected && selected.id !== state.selectedCorrelationId) state.selectedCorrelationId = selected.id;
+  const result = selected ? results.get(selected.id) : null;
+  const selectedConnection = selected ? state.connections.get(selected.connectionId)?.connection : undefined;
+  if (selected && result?.connectionId && result.status !== "unavailable") {
+    state.webSocketFlowHints.set(selected.connectionId, result.connectionId);
+    rememberTraceFlow(result.connectionId);
+  }
+  el<HTMLElement>("trace-selected-title").textContent = selected
+    ? `76 bytes · ${selected.id} · ${selectedConnection?.remoteAddress ?? selectedConnection?.url ?? selected.connectionId}`
+    : "Select a 76-byte message";
+  el<HTMLElement>("correlation-explanation").textContent = result
+    ? `${result.status.toUpperCase()} · ${result.connectionId ? `TCP flow ${result.connectionId}` : "TCP flow not uniquely identified"} · ${result.explanation}`
+    : "No received 76-byte WebSocket message is selected.";
+
+  const messageAt = selected?.timestamp ?? 0;
+  const windowStart = messageAt - 10_000;
+  const candidateFlowIds = new Set<string>(result?.evidence.map((event) => event.tcpConnectionId).filter((id): id is string => !!id) ?? []);
+  if (result?.connectionId) rememberTraceFlow(result.connectionId);
+  const endpointIPs = new Set<string>();
+  if (selectedConnection?.remoteAddress) endpointIPs.add(selectedConnection.remoteAddress.toLowerCase());
+  for (const event of result?.evidence ?? []) {
+    endpointIPs.add(event.source.toLowerCase());
+    endpointIPs.add(event.destination.toLowerCase());
+  }
+  const evidenceTimes = (result?.evidence ?? []).map((event) => Date.parse(event.timestamp)).filter(Number.isFinite);
+  const burstEnd = evidenceTimes.length ? Math.max(...evidenceTimes) : messageAt;
+  const burstStart = burstEnd - 250;
+  const retainedFlowEvents = result?.connectionId ? state.traceFlowHistory.get(result.connectionId) ?? state.networkEvents : state.networkEvents;
+  const transport = retainedFlowEvents.filter((event) => {
+    if (event.layer !== "TCP" && event.layer !== "TLS") return false;
+    const at = Date.parse(event.timestamp);
+    if (!Number.isFinite(at) || at < burstStart || at > burstEnd) return false;
+    if (result?.connectionId) return event.tcpConnectionId === result.connectionId;
+    return at >= windowStart && (result?.evidence.includes(event) ?? false);
+  });
+  const exactCarrier = result?.status === "exact" ? result.evidence[0] : undefined;
+  const exactRecords = exactCarrier?.webSocketTlsRecords ?? [];
+  const exactSegments = exactCarrier?.tcpProvenance ?? [];
+  const relatedTLS = exactCarrier ? exactRecords.map((record): CapturedNetworkEvent => ({
+    layer: "TLS", timestamp: record.timestamp, direction: exactCarrier.direction ?? "inbound",
+    source: exactCarrier.source, destination: exactCarrier.destination, protocol: "TLS",
+    length: record.end - record.start,
+    ...(exactCarrier.sourcePort !== undefined ? { sourcePort: exactCarrier.sourcePort } : {}),
+    ...(exactCarrier.destinationPort !== undefined ? { destinationPort: exactCarrier.destinationPort } : {}),
+    tlsVersion: record.version,
+    ...(exactCarrier.tcpConnectionId ? { tcpConnectionId: exactCarrier.tcpConnectionId } : {}),
+    tlsRecordStart: record.start, tlsRecordEnd: record.end,
+    ...(record.tcpProvenance ? { tcpProvenance: record.tcpProvenance } : {}),
+  })) : (result?.connectionId ? retainedFlowEvents.filter((event) => {
+    if (event.layer !== "TLS" || event.tcpConnectionId !== result.connectionId) return false;
+    const at = Date.parse(event.timestamp);
+    return Number.isFinite(at) && at >= messageAt - 5_000 && at <= messageAt;
+  }) : transport.filter((event) => event.layer === "TLS"));
+  const relatedTCP = exactCarrier ? exactSegments.map((segment): CapturedNetworkEvent => ({
+    layer: "TCP", timestamp: segment.timestamp, direction: exactCarrier.direction ?? "inbound",
+    source: segment.source ?? exactCarrier.source, destination: segment.destination ?? exactCarrier.destination,
+    protocol: "TCP", length: segment.packetPayloadLength ?? segment.end - segment.start,
+    ...((segment.sourcePort ?? exactCarrier.sourcePort) !== undefined ? { sourcePort: segment.sourcePort ?? exactCarrier.sourcePort! } : {}),
+    ...((segment.destinationPort ?? exactCarrier.destinationPort) !== undefined ? { destinationPort: segment.destinationPort ?? exactCarrier.destinationPort! } : {}),
+    ...(exactCarrier.tcpConnectionId ? { tcpConnectionId: exactCarrier.tcpConnectionId } : {}),
+    tcpSequence: segment.packetSequence ?? segment.sequence,
+    tcpPayloadLength: segment.packetPayloadLength ?? segment.end - segment.start,
+    tcpMappedBytes: segment.end - segment.start,
+    ...(segment.ipPacketLength !== undefined ? { ipPacketLength: segment.ipPacketLength } : {}),
+  })) : transport.filter((event) => event.layer === "TCP");
+  const ipSource = result?.connectionId ? state.traceFlowHistory.get(result.connectionId) ?? state.networkEvents : state.networkEvents;
+  const relatedIP = exactCarrier ? exactSegments.map((segment): CapturedNetworkEvent => ({
+    layer: "IP", timestamp: segment.timestamp, direction: exactCarrier.direction ?? "inbound",
+    source: segment.source ?? exactCarrier.source, destination: segment.destination ?? exactCarrier.destination,
+    protocol: "TCP", length: segment.ipPacketLength ?? segment.end - segment.start,
+    ...((segment.sourcePort ?? exactCarrier.sourcePort) !== undefined ? { sourcePort: segment.sourcePort ?? exactCarrier.sourcePort! } : {}),
+    ...((segment.destinationPort ?? exactCarrier.destinationPort) !== undefined ? { destinationPort: segment.destinationPort ?? exactCarrier.destinationPort! } : {}),
+    ...(exactCarrier.tcpConnectionId ? { tcpConnectionId: exactCarrier.tcpConnectionId } : {}),
+    tcpSequence: segment.packetSequence ?? segment.sequence,
+    tcpPayloadLength: segment.end - segment.start,
+    tcpMappedBytes: segment.end - segment.start,
+  })) : ipSource.filter((event) => {
+    if (event.layer !== "IP") return false;
+    const at = Date.parse(event.timestamp);
+    if (!Number.isFinite(at) || at < burstStart || at > burstEnd) return false;
+    if (result?.connectionId) return event.tcpConnectionId === result.connectionId;
+    if (at < windowStart) return false;
+    if (event.tcpConnectionId && candidateFlowIds.has(event.tcpConnectionId)) return true;
+    return !event.tcpConnectionId && endpointIPs.has(event.source.toLowerCase()) && endpointIPs.has(event.destination.toLowerCase());
+  });
+  const hostname = (() => { try { return new URL(selectedConnection?.url ?? "").hostname.toLowerCase(); } catch { return ""; } })();
+  const dnsSource = hostname
+    ? [...new Set([...(state.traceDnsHistory.get(hostname.replace(/\.$/, "")) ?? []), ...state.networkEvents.filter((event) => event.layer === "DNS")])]
+    : [];
+  const relatedDNS = hostname ? dnsSource.filter((event) => {
+    if (event.layer !== "DNS" || event.query?.toLowerCase().replace(/\.$/, "") !== hostname.replace(/\.$/, "")) return false;
+    const at = Date.parse(event.timestamp);
+    if (!Number.isFinite(at) || at > messageAt) return false;
+    return !event.addresses?.length || event.addresses.some((address) => endpointIPs.has(address.toLowerCase())) || endpointIPs.size === 0;
+  }) : [];
+  const byLayer = { DNS: relatedDNS, IP: relatedIP, TCP: relatedTCP, TLS: relatedTLS };
+  for (const layer of ["DNS", "IP", "TCP", "TLS"] as const) {
+    el<HTMLElement>(`trace-count-${layer.toLowerCase()}`).textContent = String(byLayer[layer].length);
+  }
+  const eventBody = el<HTMLTableSectionElement>("trace-events");
+  eventBody.replaceChildren();
+  for (const event of [...byLayer[state.selectedTraceLayer]].reverse()) {
+    const row = document.createElement("tr");
+    const details = event.layer === "DNS"
+      ? `${event.query ?? "DNS"} → ${(event.addresses ?? []).join(", ") || "address answer unavailable"}`
+      : event.layer === "IP"
+        ? `${event.protocol} packet · TCP seq ${event.tcpSequence ?? "?"} · payload ${event.tcpPayloadLength ?? "?"} B; ${event.tcpMappedBytes ?? event.tcpPayloadLength ?? "?"} B map to the TLS record · ${event.tcpConnectionId ?? "fragment / flow unavailable"}`
+      : event.layer === "TCP"
+          ? `${event.flags ?? ""} · segment seq ${event.tcpSequence ?? "?"} · TCP payload ${event.tcpPayloadLength ?? event.length} B; contributes ${event.tcpMappedBytes ?? event.tcpPayloadLength ?? event.length} B to the matched TLS record · ${event.tcpConnectionId ?? "flow unavailable"}`
+          : `${event.tlsVersion ?? "TLS"} · record stream [${event.tlsRecordStart ?? "?"}, ${event.tlsRecordEnd ?? "?"}) · ${event.tcpConnectionId ?? "flow unavailable"}`;
+    const recordId = event.layer === "DNS" ? `${event.query ?? "DNS"} → ${(event.addresses ?? []).join(",")}` : event.tlsRecordStart !== undefined ? `TLS ${event.tcpConnectionId ?? "?"} @${event.tlsRecordStart}` : event.tcpConnectionId ?? "—";
+    for (const value of [new Date(event.timestamp).toLocaleTimeString(), `${event.source}${event.sourcePort ? `:${event.sourcePort}` : ""}`, `${event.destination}${event.destinationPort ? `:${event.destinationPort}` : ""}`, `${event.length} B`, event.tcpConnectionId ?? "—", recordId, details]) {
+      const cell = document.createElement("td"); cell.textContent = value; row.append(cell);
+    }
+    eventBody.append(row);
+  }
+}
+
+function scheduleTcpWsCorrelationRender(): void {
+  if (correlationRenderTimer !== null || el<HTMLElement>("view-correlation").hidden) return;
+  correlationRenderTimer = window.setTimeout(() => {
+    correlationRenderTimer = null;
+    if (!el<HTMLElement>("view-correlation").hidden) renderTcpWsCorrelation();
+  }, LIVE_RENDER_INTERVAL_MS);
+}
+
+function scheduleNetworkMonitorRender(): void {
+  if (networkRenderTimer !== null || el<HTMLElement>("view-network").hidden) return;
+  networkRenderTimer = window.setTimeout(() => {
+    networkRenderTimer = null;
+    if (!el<HTMLElement>("view-network").hidden) renderNetworkMonitor();
+  }, LIVE_RENDER_INTERVAL_MS);
+}
+
+function handleComparisonMessage(message: WorkerResponse | WorkerEvent): void {
+  if (message.type === "snapshot") {
+    state.compareFrames = [...message.frames];
+    state.compareAttached = message.status.attached;
+    renderComparison();
+    return;
+  }
+  if (message.type === "frame-added") {
+    state.compareFrames.push(message.frame);
+    if (state.compareFrames.length > 1000) state.compareFrames.splice(0, state.compareFrames.length - 1000);
+    renderComparison();
+    return;
+  }
+  if (message.type === "status" || message.type === "status-changed") {
+    state.compareAttached = message.status.attached;
+    renderComparison();
+    return;
+  }
+  if (message.type === "frames-cleared" || message.type === "capture-reset") {
+    state.compareFrames = [];
+    renderComparison();
+    return;
+  }
+  if (message.type === "error") {
+    el<HTMLElement>("compare-status").textContent = `Session B error: ${message.message}`;
+  }
+}
+
+async function refreshComparisonTabs(): Promise<void> {
+  const select = el<HTMLSelectElement>("compare-tab-select");
+  const tabs = await chrome.tabs.query({});
+  const eligible = tabs.filter((tab) => tab.id !== undefined && tab.id !== state.tabId && tab.url && /^https?:/.test(tab.url));
+  select.replaceChildren(new Option("Choose another open tab", ""));
+  for (const tab of eligible) {
+    const parsed = new URL(tab.url!);
+    select.add(new Option(`${tab.title || "Untitled tab"} · ${parsed.host}`, String(tab.id)));
+  }
+  el<HTMLElement>("compare-status").textContent = eligible.length
+    ? "Choose another open web tab. Matching sites produce the clearest comparison; Session B is capture-only."
+    : "No other web tabs found. Open the second tab, then click Refresh tabs.";
+}
+
+function startComparison(): void {
+  const tabId = Number(el<HTMLSelectElement>("compare-tab-select").value);
+  if (!Number.isInteger(tabId) || tabId <= 0 || tabId === state.tabId) {
+    void chooseComparisonTab();
+    return;
+  }
+  stopComparison();
+  const tab = document.getElementById("compare-tab-select") as HTMLSelectElement;
+  state.compareTitle = tab.selectedOptions[0]?.textContent ?? `Tab ${tabId}`;
+  state.compareTabId = tabId;
+  state.compareFrames = [];
+  state.compareStartedAt = Date.now();
+  const port = chrome.runtime.connect({ name: portNameForTab(tabId) });
+  state.comparePort = port;
+  port.onMessage.addListener((message: unknown) => handleComparisonMessage(message as WorkerResponse | WorkerEvent));
+  port.onDisconnect.addListener(() => {
+    state.comparePort = null;
+    state.compareAttached = false;
+    el<HTMLElement>("compare-status").textContent = "Session B disconnected. Check the second tab or debugger access.";
+    renderComparison();
+  });
+  port.postMessage({ type: "request-snapshot" } satisfies PanelRequest);
+  port.postMessage({ type: "start-capture", mode: "cdp", allowAutoActions: false } satisfies PanelRequest);
+  renderComparison();
+}
+
+async function chooseComparisonTab(): Promise<void> {
+  const select = el<HTMLSelectElement>("compare-tab-select");
+  await refreshComparisonTabs();
+  if (select.options.length === 2) {
+    // When there is only one eligible tab, make the primary action a true
+    // one-click add flow instead of requiring a separate dropdown selection.
+    select.selectedIndex = 1;
+    startComparison();
+    return;
+  }
+  if (select.options.length > 2) {
+    el<HTMLElement>("compare-status").textContent = "Select Session B from the tab list, then click Start Session B.";
+    try { select.showPicker(); } catch { select.focus(); }
+    return;
+  }
+  el<HTMLElement>("compare-status").textContent = "No other web tab is open. Open the second page in a new tab, then click Start Session B again.";
+}
+
+function stopComparison(): void {
+  const port = state.comparePort;
+  state.comparePort = null;
+  state.compareTabId = null;
+  state.compareFrames = [];
+  state.compareStartedAt = null;
+  state.compareAttached = false;
+  if (port) port.disconnect();
+  renderComparison();
+}
+
+function renderComparison(): void {
+  el<HTMLElement>("compare-primary-label").textContent = `Session A: ${state.interfaceSnapshot?.title || "current inspected tab"}`;
+  el<HTMLButtonElement>("btn-compare-stop").disabled = !state.comparePort;
+  el<HTMLButtonElement>("btn-compare-start").disabled = Boolean(state.comparePort);
+  if (state.comparePort) el<HTMLElement>("compare-status").textContent = `${state.compareTitle} · ${state.compareAttached ? "capturing" : "connecting"} · capture only`;
+  const startAt = state.compareStartedAt ?? Date.now();
+  const pairs = compareFrames(
+    state.frames.filter((frame) => frame.timestamp >= startAt),
+    state.compareFrames.filter((frame) => frame.timestamp >= startAt),
+  ).slice(-100).reverse();
+  const rows = pairs.map((pair, index) => {
+    const row = document.createElement("tr");
+    const cells = [String(pairs.length - index), pair.a.messageType ?? `${pair.a.protobufLike ? "Protobuf-like" : pair.a.kind} · opcode ${pair.a.opcode}`, pair.a.direction.toUpperCase(), String(pair.a.size), new Date(pair.a.timestamp).toLocaleTimeString(), new Date(pair.b.timestamp).toLocaleTimeString(), `${pair.deltaMs > 0 ? "+" : ""}${pair.deltaMs.toFixed(1)} ms`];
+    for (const value of cells) { const cell = document.createElement("td"); cell.textContent = value; row.append(cell); }
+    row.lastElementChild?.setAttribute("data-late", String(pair.deltaMs > 50));
+    return row;
+  });
+  el<HTMLTableSectionElement>("compare-rows").replaceChildren(...rows);
+  el<HTMLElement>("compare-empty").hidden = pairs.length > 0;
+  el<HTMLElement>("compare-matched").textContent = String(pairs.length);
+  const average = pairs.length ? pairs.reduce((sum, pair) => sum + pair.deltaMs, 0) / pairs.length : null;
+  el<HTMLElement>("compare-average").textContent = average === null ? "—" : `${average.toFixed(1)} ms`;
+  el<HTMLElement>("compare-latest").textContent = pairs[0] ? `${pairs[0].deltaMs > 0 ? "+" : ""}${pairs[0].deltaMs.toFixed(1)} ms` : "—";
+}
+
 function applySnapshot(snapshot: SnapshotResponse): void {
   state.status = snapshot.status;
   state.connections = new Map(snapshot.connections.map((record) => [record.connection.id, record]));
   state.frames = [...snapshot.frames];
   state.payloads.clear();
+  state.payloadHashes.clear();
   state.chosenTypes.clear();
   state.forcedDecodes.clear();
   applyStatusRetention(snapshot.status.retentionLimit);
@@ -296,6 +845,12 @@ function applySnapshot(snapshot: SnapshotResponse): void {
   renderMessages();
   renderStatus();
   renderSchemaSummary();
+  renderInterfaceSnapshot();
+  for (const frame of state.frames.filter((item) => item.direction === "receive" && item.size === 76).slice(-300)) {
+    void ensurePayload(frame.id).then((payload) => { if (payload) hashTraceFrame(frame, payload); });
+  }
+  scheduleTcpWsCorrelationRender();
+  if (state.comparePort) renderComparison();
 }
 
 function applyStatusRetention(limit: number): void {
@@ -314,6 +869,7 @@ function trimLocalFrames(): void {
       state.forcedDecodes.delete(frame.id);
       state.outcomes.delete(frame.id);
       state.shapes.delete(frame.id);
+      state.payloadHashes.delete(frame.id);
     }
   }
 }
@@ -322,7 +878,7 @@ function trimLocalFrames(): void {
 /* Views                                                               */
 /* ------------------------------------------------------------------ */
 
-type PanelView = "capture" | "settings";
+type PanelView = "capture" | "compare" | "settings" | "network" | "correlation";
 type SettingsView = "general" | "decoding" | "picked" | "schemas";
 
 /**
@@ -338,7 +894,13 @@ function showView(view: PanelView): void {
     tab.setAttribute("aria-selected", active ? "true" : "false");
   }
   el<HTMLElement>("view-capture").hidden = view !== "capture";
+  el<HTMLElement>("view-network").hidden = view !== "network";
+  el<HTMLElement>("view-compare").hidden = view !== "compare";
   el<HTMLElement>("view-settings").hidden = view !== "settings";
+  el<HTMLElement>("view-correlation").hidden = view !== "correlation";
+  if (view === "compare") void refreshComparisonTabs();
+  if (view === "network") renderNetworkMonitor();
+  if (view === "correlation") renderTcpWsCorrelation();
   if (view === "settings") {
     // The attach notice and capture errors describe the capture view; leaving
     // them above the settings form would be noise. They reappear on return.
@@ -403,6 +965,47 @@ function renderStatus(): void {
   stopBtn.disabled = !status.attached;
   pauseBtn.disabled = !status.attached;
   pauseBtn.textContent = status.paused ? "Resume" : "Pause";
+}
+
+function renderInterfaceSnapshot(): void {
+  const section = el<HTMLElement>("interface-snapshot");
+  const page = el<HTMLParagraphElement>("interface-snapshot-page");
+  const stake = el<HTMLParagraphElement>("interface-snapshot-stake");
+  const text = el<HTMLPreElement>("interface-snapshot-text");
+  const controls = el<HTMLUListElement>("interface-controls");
+  const snapshot = state.interfaceSnapshot;
+  section.hidden = false;
+  if (!snapshot) {
+    page.textContent = "Live page view";
+    stake.textContent = state.status?.attached
+      ? "Capture is running; waiting for the page observer."
+      : "Start capture to inspect the current page.";
+    stake.removeAttribute("data-signal");
+    text.textContent = "No page text received yet.";
+    el<HTMLImageElement>("live-page-frame").hidden = true;
+    controls.replaceChildren();
+    return;
+  }
+  page.textContent = [snapshot.title, snapshot.url].filter(Boolean).join(" · ");
+  const signal = classifyStakeText(snapshot.title, snapshot.url, snapshot.visibleText, snapshot.controls);
+  stake.dataset.signal = signal.kind;
+  stake.textContent = signal.evidence
+    ? `${signal.label} — page text: “${signal.evidence}”`
+    : signal.label;
+  text.textContent = snapshot.visibleText || "No visible page text was found.";
+  el<HTMLImageElement>("live-page-frame").hidden = !state.livePageFrame;
+  controls.replaceChildren(...snapshot.controls.map((control) => {
+    const row = document.createElement("li");
+    const label = document.createElement("span");
+    label.textContent = `${control.kind}: ${control.label}${control.value ? ` (${control.value})` : ""} · ${control.color}`;
+    const button = document.createElement("button");
+    button.type = "button";
+    button.dataset.control = JSON.stringify([control.sessionId, control.executionContextId, control.index]);
+    button.textContent = "Click";
+    button.disabled = control.disabled;
+    row.append(label, button);
+    return row;
+  }));
 }
 
 function showError(message: string): void {
@@ -640,6 +1243,15 @@ function buildRow(frame: FrameMetadata): HTMLTableRowElement {
   dirLabel.dataset.dir = frame.direction;
   dirLabel.textContent = frame.direction === "send" ? "SEND" : "RECV";
   dir.append(dirLabel);
+  if (frame.direction === "receive" && frame.size === 76) {
+    const warning = document.createElement("span");
+    warning.className = "message-76-warning";
+    warning.textContent = "⚠";
+    warning.title = "Received 76-byte WebSocket message";
+    warning.setAttribute("role", "img");
+    warning.setAttribute("aria-label", "Received 76-byte WebSocket message");
+    dir.append(warning);
+  }
 
   const conn = document.createElement("td");
   conn.className = "col-conn";
@@ -1225,6 +1837,9 @@ function renderDiagnosticsTab(frame: FrameMetadata, bytes: Uint8Array | null): v
     ["Frame id", frame.id],
     ["Connection id", frame.connectionId],
     ["Connection URL", connection?.url ?? "(unknown)"],
+    ...(connection?.remoteAddress
+      ? [["Browser-reported peer", `${connection.remoteAddress}${connection.remotePort ? `:${connection.remotePort}` : ""}`] as [string, string]]
+      : []),
     ["Connection state", connection?.state ?? "(unknown)"],
     ["Frame kind", `${frame.kind} (opcode ${frame.opcode})`],
     ["Bytes", String(frame.size)],
@@ -1762,6 +2377,21 @@ function ensurePayload(frameId: string): Promise<FramePayloadResponse | null> {
 /* ------------------------------------------------------------------ */
 
 function wireStaticHandlers(): void {
+  el<HTMLUListElement>("interface-controls").addEventListener("click", (event) => {
+    const button = (event.target as HTMLElement).closest<HTMLButtonElement>("button[data-control]");
+    if (!button) return;
+    let parsed: [string | null, number, number];
+    try {
+      parsed = JSON.parse(button.dataset.control ?? "") as [string | null, number, number];
+    } catch {
+      return;
+    }
+    const [sessionId, executionContextId, index] = parsed;
+    const control = state.interfaceSnapshot?.controls.find((item) => item.sessionId === sessionId && item.executionContextId === executionContextId && item.index === index);
+    if (!control) return;
+    if (/bet|wager|stake|cash.?out/i.test(control.label) && !window.confirm(`This control may affect a wager: “${control.label}”. Click it?`)) return;
+    send({ type: "click-page-control", sessionId, executionContextId, index });
+  });
   el<HTMLButtonElement>("btn-start").addEventListener("click", () => {
     send({ type: "start-capture", mode: "cdp" });
   });
@@ -1778,6 +2408,10 @@ function wireStaticHandlers(): void {
   el<HTMLButtonElement>("btn-export").addEventListener("click", () => {
     void exportJson();
   });
+  el<HTMLButtonElement>("btn-compare-start").addEventListener("click", startComparison);
+  el<HTMLButtonElement>("btn-compare-stop").addEventListener("click", stopComparison);
+  el<HTMLButtonElement>("btn-compare-refresh").addEventListener("click", () => { void refreshComparisonTabs(); });
+  el<HTMLSelectElement>("compare-tab-select").addEventListener("change", renderComparison);
   for (const tab of document.querySelectorAll<HTMLButtonElement>(".view-tab")) {
     tab.addEventListener("click", () => showView((tab.dataset.view ?? "capture") as PanelView));
   }
@@ -1833,6 +2467,17 @@ function wireStaticHandlers(): void {
     suspendStreaming();
     renderMessages();
   });
+  el<HTMLInputElement>("network-search").addEventListener("input", renderNetworkMonitor);
+  el<HTMLSelectElement>("network-layer").addEventListener("change", renderNetworkMonitor);
+  for (const tab of document.querySelectorAll<HTMLButtonElement>(".trace-layer-tab")) {
+    tab.addEventListener("click", () => {
+      state.selectedTraceLayer = (tab.dataset.layer ?? "DNS") as PanelState["selectedTraceLayer"];
+      for (const candidate of document.querySelectorAll<HTMLButtonElement>(".trace-layer-tab")) {
+        candidate.classList.toggle("is-active", candidate === tab);
+      }
+      renderTcpWsCorrelation();
+    });
+  }
 
   for (const tab of document.querySelectorAll<HTMLButtonElement>(".tab")) {
     tab.addEventListener("click", () => {
